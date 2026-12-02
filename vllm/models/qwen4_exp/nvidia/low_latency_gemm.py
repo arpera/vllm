@@ -17,11 +17,13 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     shape_dynamic_skinny_gemm,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.utils import cuda_flashinfer_bf16_gemm_impl
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
 )
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import is_flashinfer_bf16_tuning_loaded
 from vllm.utils.torch_utils import direct_register_custom_op
 
 QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
@@ -494,6 +496,14 @@ def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.
         and shape_dynamic_skinny_gemm.is_available()
     ):
         return shape_dynamic_skinny_gemm(x, weight, config)
+    if is_flashinfer_bf16_tuning_loaded():
+        # --linear-backend flashinfer. These layers replaced their quant method,
+        # so their GEMMs never reach dispatch_unquantized_gemm: run the path it
+        # gives every other unquantized layer. It checks the tensors and the
+        # tuning file and falls back to F.linear itself.
+        return cuda_flashinfer_bf16_gemm_impl(
+            x, weight, None, current_platform.is_arch_support_pdl(), "flashinfer"
+        )
     return torch.nn.functional.linear(x, weight)
 
 
