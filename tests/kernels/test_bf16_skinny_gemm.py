@@ -1717,3 +1717,60 @@ def test_fallback_preserves_default_method() -> None:
     output = method.apply(SimpleNamespace(weight=weight), x)
 
     torch.testing.assert_close(output, torch.nn.functional.linear(x, weight))
+
+
+@pytest.mark.parametrize(
+    "tuning_loaded,rows,expected",
+    [
+        (True, 1, "skinny"),  # a skinny plan for this row count wins
+        (True, 4, "flashinfer"),  # no plan: the FlashInfer backend path
+        (False, 4, "linear"),  # no plan, no tuning file: F.linear as before
+    ],
+)
+def test_qwen4_exp_low_latency_gemm_flashinfer_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tuning_loaded: bool,
+    rows: int,
+    expected: str,
+) -> None:
+    calls: list[str] = []
+
+    class FakeSkinnyGemm:
+        def is_available(self) -> bool:
+            return True
+
+        def __call__(self, x, weight, config):
+            calls.append("skinny")
+            return x.new_zeros(x.shape[0], weight.shape[0])
+
+    def fake_flashinfer(x, weight, bias, pdl, vllm_backend):
+        assert vllm_backend == "flashinfer"
+        calls.append("flashinfer")
+        return x.new_zeros(x.shape[0], weight.shape[0])
+
+    monkeypatch.setattr(
+        qwen4_exp_gemm.current_platform, "get_device_capability", lambda: (10, 0)
+    )
+    monkeypatch.setitem(
+        qwen4_exp_gemm.QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY,
+        (10, 0),
+        {(8, 16): {1: SkinnyGemmConfig(1, 128, 1)}},
+    )
+    monkeypatch.setattr(qwen4_exp_gemm, "_runtime_ok", lambda x, w, c: True)
+    monkeypatch.setattr(qwen4_exp_gemm, "shape_dynamic_skinny_gemm", FakeSkinnyGemm())
+    monkeypatch.setattr(
+        qwen4_exp_gemm, "is_flashinfer_bf16_tuning_loaded", lambda: tuning_loaded
+    )
+    monkeypatch.setattr(
+        qwen4_exp_gemm, "cuda_flashinfer_bf16_gemm_impl", fake_flashinfer
+    )
+
+    x = torch.randn(rows, 16)
+    weight = torch.randn(8, 16)
+    out = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
+
+    if expected == "linear":
+        assert calls == []
+        torch.testing.assert_close(out, torch.nn.functional.linear(x, weight))
+    else:
+        assert calls == [expected]
