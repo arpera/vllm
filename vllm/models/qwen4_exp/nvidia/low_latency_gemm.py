@@ -22,6 +22,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import (
+    flashinfer_bf16_mm,
+    is_flashinfer_bf16_gemm_outside_cuda_graphs,
+    is_flashinfer_bf16_gemm_tuned,
+    is_flashinfer_bf16_tuning_loaded,
+)
 from vllm.utils.torch_utils import direct_register_custom_op
 
 QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
@@ -482,7 +488,32 @@ class Qwen4ExpLowLatencyEmbeddingMethod(
     pass
 
 
+def _flashinfer_bf16_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    """The FlashInfer BF16 GEMM that `--linear-backend flashinfer` runs for other
+    unquantized layers, or None when the tuning file has no tactic for this
+    (M bucket, N, K) or the call runs outside the CUDA graphs.
+
+    The low-latency method replaces these layers' quant method, so without this
+    their GEMMs never reach `dispatch_unquantized_gemm`: every row count without
+    a skinny plan (all of them under MTP verify, M = 4 x requests) ran `F.linear`.
+    """
+    if x.dim() != 2 or not x.is_contiguous() or not _is_packed_row_major(weight):
+        return None
+    m, k = x.shape
+    if is_flashinfer_bf16_gemm_outside_cuda_graphs(m) or not (
+        is_flashinfer_bf16_gemm_tuned(m, weight.shape[0], k)
+    ):
+        return None
+    return flashinfer_bf16_mm(
+        x, weight.t(), None, current_platform.is_arch_support_pdl(), "auto"
+    )
+
+
 def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if is_flashinfer_bf16_tuning_loaded():
+        out = _flashinfer_bf16_gemm(x, weight)
+        if out is not None:
+            return out
     plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
         current_platform.get_device_capability(), {}
     )
