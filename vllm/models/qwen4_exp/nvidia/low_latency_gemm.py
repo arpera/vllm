@@ -1157,9 +1157,10 @@ def enable_qwen4_exp_low_latency_gemm(
         return
     if not shape_dynamic_skinny_gemm.is_available():
         return
-    if get_flashinfer_bf16_dispatch() is not None:
-        # --linear-backend=flashinfer: the layers keep the unified dispatch.
-        return
+    # --linear-backend=flashinfer: the LM head and the linear layers on the
+    # FlashInfer BF16 dispatch keep it; layers taken off it (GDN ba and qkvz)
+    # get the model's plans.
+    flashinfer = get_flashinfer_bf16_dispatch() is not None
 
     warmup_configs: set[SkinnyGemmConfig] = set()
     for child in module.modules():
@@ -1174,6 +1175,11 @@ def enable_qwen4_exp_low_latency_gemm(
         )
         if not (is_linear or is_head):
             continue
+        old = child.quant_method
+        if flashinfer and (
+            is_head or getattr(old, "uses_flashinfer_bf16_dispatch", False)
+        ):
+            continue
         weight = getattr(child, "weight", None)
         if weight is None or weight.dim() != 2:
             continue
@@ -1181,7 +1187,12 @@ def enable_qwen4_exp_low_latency_gemm(
         if plan is None:
             continue
         if is_linear:
-            child.quant_method = Qwen4ExpLowLatencyLinearMethod()
+            assert isinstance(old, UnquantizedLinearMethod)
+            # The constructor would put the layer back on the FlashInfer dispatch.
+            method = Qwen4ExpLowLatencyLinearMethod()
+            method._gemm_impl = old._gemm_impl
+            method.uses_flashinfer_bf16_dispatch = old.uses_flashinfer_bf16_dispatch
+            child.quant_method = method
         else:
             child.quant_method = Qwen4ExpLowLatencyEmbeddingMethod()
         warmup_configs.update(plan.values())
