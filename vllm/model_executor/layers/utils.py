@@ -976,13 +976,16 @@ def cpu_unquantized_gemm(
 
 def uses_flashinfer_bf16_dispatch(linear_backend: str) -> bool:
     """Whether `linear_backend` is the JSON-tuned FlashInfer BF16 backend
-    (`--linear-backend=flashinfer`) and FlashInfer's BF16 auto backend runs on
-    this GPU. Ordinary BF16 GEMMs then use `dispatch_unquantized_gemm`, with
-    torch for GEMMs the tuning file lacks, instead of skinny GEMM plans."""
+    (`--linear-backend=flashinfer`, the default), FlashInfer's BF16 auto backend
+    runs on this GPU and a tuning file for the model was loaded. Ordinary BF16
+    GEMMs then use `dispatch_unquantized_gemm`, with torch for GEMMs the tuning
+    file lacks, instead of skinny GEMM plans. Otherwise they keep the automatic
+    path, skinny GEMM plans and model-specific GEMMs included."""
     return (
         linear_backend == "flashinfer"
         and current_platform.is_cuda()
         and is_flashinfer_auto_bf16_gemm_supported()
+        and load_flashinfer_bf16_tuning_for_current_model()
     )
 
 
@@ -1017,7 +1020,11 @@ def dispatch_unquantized_gemm(
         return cuda_unquantized_gemm
 
     if not backend_spec.is_supported():
-        logger.warning_once(
+        # "flashinfer" is the default: no warning on GPUs FlashInfer lacks.
+        log = (
+            logger.info_once if linear_backend == "flashinfer" else logger.warning_once
+        )
+        log(
             "--linear-backend=%s requested FlashInfer mm_bf16 backend %r, "
             "but it is unavailable on the current hardware or environment; "
             "using automatic selection for unquantized linear layers.",

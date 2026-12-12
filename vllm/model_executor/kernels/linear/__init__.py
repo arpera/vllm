@@ -293,6 +293,11 @@ from vllm.platforms import PlatformEnum, current_platform
 logger = init_logger(__name__)
 
 
+# Backends that keep the automatic choice where they have no kernel of their own:
+# "flashinfer", the default, only adds FlashInfer candidates ahead of it.
+_AUTO_LINEAR_BACKENDS = ("auto", "flashinfer")
+
+
 def _get_linear_backend(*, quantization: str) -> str:
     """Get the linear_backend setting from the current vllm config."""
     from vllm.config import get_current_vllm_config_or_none
@@ -313,7 +318,7 @@ def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     if not can_implement:
         raise ValueError(f"Batch-invariant FP8: {reason}")
     linear_backend = _get_linear_backend(quantization=quantization)
-    if linear_backend not in ("auto", "triton"):
+    if linear_backend not in (*_AUTO_LINEAR_BACKENDS, "triton"):
         logger.warning_once(
             "VLLM_BATCH_INVARIANT overrides --linear-backend=%s; "
             "using the Triton backend for deterministic execution.",
@@ -477,6 +482,14 @@ def _resolve_backend_kernels(
     linear_backend = _get_linear_backend(quantization=quantization)
     if linear_backend == "auto":
         return kernels
+    if linear_backend == "flashinfer":
+        # The default: FlashInfer kernels first, then the automatic candidates
+        # for GPUs and layers FlashInfer cannot serve.
+        backend_kernels = _LINEAR_BACKEND_KERNEL_MAP["flashinfer"]
+        preferred = [kernel for kernel in kernels if kernel in backend_kernels]
+        if not preferred:
+            return kernels
+        return preferred + [k for k in kernels if k not in backend_kernels]
     filtered = _filter_kernels_by_backend(linear_backend, kernels)
     if not filtered:
         logger.warning_once(
@@ -1285,7 +1298,7 @@ def init_mxfp6_linear_kernel(
     possible = list(_POSSIBLE_MXFP6_KERNELS.get(platform, []))
 
     # Apply --linear-backend filtering when set.
-    if linear_backend != "auto":
+    if linear_backend not in _AUTO_LINEAR_BACKENDS:
         filtered = _filter_kernels_by_backend(linear_backend, possible)
         if not filtered:
             raise ValueError(
@@ -1398,14 +1411,14 @@ def init_nvfp4_linear_kernel(
                     reason,
                 )
                 force_kernel, bi_backend = EmulationNvFp4LinearKernel, "emulation"
-        if linear_backend not in ("auto", bi_backend):
+        if linear_backend not in (*_AUTO_LINEAR_BACKENDS, bi_backend):
             logger.warning_once(
                 "VLLM_BATCH_INVARIANT overrides --linear-backend=%s; using the "
                 "%s backend for deterministic execution.",
                 linear_backend,
                 bi_backend,
             )
-    elif linear_backend == "auto" and use_a16:
+    elif linear_backend in _AUTO_LINEAR_BACKENDS and use_a16:
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
         # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103,

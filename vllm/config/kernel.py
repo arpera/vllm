@@ -551,7 +551,7 @@ class KernelConfig:
       per-tensor fp8 cache
     """
 
-    linear_backend: LinearBackend = "auto"
+    linear_backend: LinearBackend = "flashinfer"
     """Backend for linear layer GEMM kernels. Available options:
 
     Layer types without an implementation from the requested backend use
@@ -559,12 +559,14 @@ class KernelConfig:
 
     - "auto": Automatically select the best backend based on model and hardware
     - "cutlass": Use CUTLASS-based kernels
-    - "flashinfer": Use FlashInfer with `backend="auto"`, letting its autotuner
-      choose among the backends that share one weight layout: BF16 (SM10x),
-      FP8 per-tensor and NVFP4. Unquantized BF16 layers use the FlashInfer tuning
+    - "flashinfer" (default): Use FlashInfer with `backend="auto"`, letting its
+      autotuner choose among the backends that share one weight layout: BF16
+      (SM10x) and NVFP4. Unquantized BF16 layers use the FlashInfer tuning
       file shipped for the model, its TP size and the GPU architecture (see
       `vllm/model_executor/layers/gemmbf16_configs`); without such a file, and
-      for GEMM shapes it does not contain, they use torch
+      for GEMM shapes it does not contain, they use torch. Other layer types,
+      and GPUs or environments where FlashInfer cannot run, use automatic
+      selection
     - "flashinfer_cutlass": Use FlashInfer with CUTLASS kernels
     - "flashinfer_cutedsl": Use FlashInfer with CuTe-DSL kernels
       (BF16, NVFP4, MXFP8, W4A16_NVFP4)
