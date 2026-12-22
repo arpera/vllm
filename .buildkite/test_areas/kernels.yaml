@@ -347,9 +347,13 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
+  - tests/model_executor/test_qwen_triton_warmup.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/fla
+    - >-
+      pytest -v -s
+      tests/kernels/fla
+      tests/model_executor/test_qwen_triton_warmup.py::test_replayssm_packed_norm_warmup_covers_strided_gate
   mirror:
     amd:
       automatic_shard: true

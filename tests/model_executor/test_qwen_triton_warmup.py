@@ -107,9 +107,52 @@ def test_qwen_gdn_fused_mtp_warmup_covers_reachable_tile_sizes(
     assert tiles == ({32} if max_num_reqs == 1 else {32, 64, v})
 
 
-def _num_compiled_replayssm_kernels() -> int:
-    kernel = replayssm_ops.fused_recurrent_gated_delta_rule_replayssm_kernel
+def _num_compiled(kernel) -> int:
     return sum(len(cache[0]) for cache in kernel.device_caches.values())
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA packed norm path")
+def test_replayssm_packed_norm_warmup_covers_strided_gate() -> None:
+    """Flash-Next TP=2 reads z from packed QKVZ with one norm group per head."""
+    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
+        layer_norm_fwd,
+        layer_norm_fwd_kernel,
+    )
+
+    device = torch.device("cuda")
+    hv, v, tokens = 24, 128, 64
+    config = replace(
+        _cuda_gdn_config(),
+        h=8,
+        hv=hv,
+        k=128,
+        v=v,
+        norm_activation="sigmoid",
+        replayssm_packed_norm=True,
+    )
+    kernel = layer_norm_fwd_kernel.fn
+    kernel.device_caches.clear()
+    _warm_gated_rms_norm_kernel(device, config, tokens, config.conv_dtype)
+    compiled = _num_compiled(kernel)
+    qkvz = torch.zeros(
+        tokens, config.conv_dim + hv * v, device=device, dtype=config.conv_dtype
+    )
+    x = qkvz.new_zeros((tokens, hv * v))
+    weight = qkvz.new_ones((v,)).expand(hv, v)
+    for n in (1, 4, 16, 33, tokens):
+        layer_norm_fwd(
+            x[:n],
+            weight,
+            None,
+            1e-6,
+            z=qkvz[:n, config.conv_dim :],
+            out=x[:n],
+            group_size=v,
+            is_rms_norm=True,
+            activation=config.norm_activation,
+        )
+    torch.accelerator.synchronize(device)
+    assert _num_compiled(kernel) == compiled
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
@@ -142,7 +185,8 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
         replayssm_cache=cache,
     )
     _warm_replayssm_decode_kernel(device, config, torch.bfloat16, max_num_reqs)
-    num_compiled = _num_compiled_replayssm_kernels()
+    kernel = replayssm_ops.fused_recurrent_gated_delta_rule_replayssm_kernel
+    num_compiled = _num_compiled(kernel)
 
     for num_reqs in (1, 2, 6, 7, 64, 96, 97, max_num_reqs):
         qkvz = torch.zeros(
@@ -176,17 +220,16 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
                 use_qk_l2norm_in_kernel=True,
             )
     torch.accelerator.synchronize(device)
-    assert _num_compiled_replayssm_kernels() == num_compiled
+    assert _num_compiled(kernel) == num_compiled
 
 
 def _num_compiled_gdn_verify_kernels() -> int:
     return sum(
-        len(cache[0])
+        _num_compiled(kernel)
         for kernel in (
             gdn_replayssm._gdn_replayssm_verify_kernel,
             gdn_replayssm._gdn_replayssm_verify_fp32_kernel,
         )
-        for cache in kernel.device_caches.values()
     )
 
 
